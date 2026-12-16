@@ -1,0 +1,3 @@
+# verify_nemotron.py: full transitive pin. Source: uv script env verify-nemotron-2081a2ac78252e97 (env created 2026-12-15 23:38).
+# uv 0.13.5, CPython 3.12.15. Frozen with `uv pip freeze`; see MODELS.txt for the provenance table.
+numpy==2.5.5

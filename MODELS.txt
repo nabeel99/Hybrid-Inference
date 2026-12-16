@@ -1,0 +1,77 @@
+MODELS.txt: what was pinned, and why each value is believed to be the one used. models.env holds the values the scripts read.
+Machine of the archived runs: Apple M4 Max, 128 GB, macOS 27.0.1 (build 26A434). uv 0.13.5, CPython 3.12.15 (meta.json "python" field of every run).
+"proven" = the archive itself shows the value was in use; "not proven" = current cache or resolution, no record of use.
+
+== Python packages (full transitive lists in requirements-lock/<script>.txt)
+package               version   evidence                                                                                          proven
+mlx                   0.32.5    uv script env of run.py (created 2026-12-06 15:09, before the first run at 21:38; all 52           yes
+mlx-lm                0.32.2    package folders unchanged since, only .pyc files newer); the same versions in orderfix.py's        yes
+mlx-decision          1.4.0     header and in raw_orderfix/run.log, RUN_NOTES (re-time section) and raw_retime/conditions.log        yes
+numpy                 2.5.5     (conditions.log also lists transformers 5.27.1: that line comes from a separate probe env,         yes
+tokenizers            0.23.3    not the run.py env, which holds 5.26.0)                                                            yes
+transformers          5.26.0    run.py / run_llm.py / train_*.py envs (all created 2026-12-06, unchanged); RUN_NOTES "Environment"   yes
+huggingface-hub       2.6.0     same envs                                                                                          yes
+torch                 2.15.0    train_deberta.py env (created 2026-12-06 15:56, before the DeBERTa runs at 21:40); RUN_NOTES         yes
+sentencepiece         0.2.3     same env                                                                                           yes
+protobuf              7.36.2    same env (later envs hold 7.37.0; not used by any score)                                          yes
+matplotlib            3.11.2    analyze.py env (2026-12-06, again 2026-12-16 with pyparsing 3.3.4 instead of 3.3.3)                 yes
+datasets              5.2.0     installed 2026-12-06 15:57:57 in uv's archive; the BoolQ cache it built is stamped 15:58:09        yes (package); its transitive set is not locked
+CPython               3.12.15   meta.json "python" field of every archived run                                                    yes
+uv                    0.13.5    RUN_NOTES "Environment"; "uv =" line in every env's pyvenv.cfg; installed version                  yes
+lock files of gen_synthetic.py (tier 3 was not run), the *_ordercheck.py / test_*.py / verify_*.py scripts use the env each of them had when it ran.
+gen_synthetic.txt is the run_llm.py set: not proven used.
+
+== Hugging Face models (revision = commit hash)
+repo                                                          revision                                  evidence                                                                                           proven
+mlx-community/Qwen3-4B-Instruct-2507-bf16                     f9e77d4283734966e9cd641bf35547f0cff5d427  only snapshot in the HF cache; it is also the hub's main today, last changed 2026-01-07 (before the runs)  yes
+mlx-community/Qwen3-4B-Instruct-2507-8bit                     0e42af58449718de7931ee04f28191fbe6c43a56  same (hub main today, last changed 2025-08-06)                                                      yes
+mlx-community/Qwen3-4B-Instruct-2507-4bit                     50d427756c6b1b2fe0c0a10f67fbda1fc8e82c1b  same (hub main today, last changed 2026-01-02)                                                      yes
+Cloudflare/clef-flash                                         22b75507981345858dd152fbd9a6f8c0c4068b0a  only snapshot; created 2026-12-06 15:32 by the conversion (logs/convert_q8.log); mlx-decision has no pin  yes
+                                                                                                        for it, so the then-newest commit was used; hub main today, last changed 2026-11-10
+convaiinnovations/laya                                        ed6524f5ce8961e6b8dbd25004fa9b8ac8e80ec5  snapshot created 2026-12-06 15:33, the one that holds the root weights (the other snapshot, 55cf4c4,    yes
+                                                                                                        holds only the multilingual/ and typed-decisions/ folders); hub main today, last changed 2026-12-02
+fastino/GLiDE-9B                                              eff5e5ff7d69e005f5cc0b1e2bc4ae07561f811e  NOTES_glide.md, raw_retime/conditions.log, only snapshot. mlx-decision 1.4.0 pins ab54df5acba0eebf7df45560ffdaacd64e32df3b  yes
+                                                                                                        for this repo; with HF_HUB_OFFLINE=1 and that commit not cached it falls back to the cached one, so the
+                                                                                                        archived runs used eff5e5ff. run.py --revision now loads eff5e5ff explicitly
+MrKingLollipop/NVIDIA-Nemotron-3.5-Decision-8B-MLX-8bit      0ffc44088c6464c783e49e2e4c328609befe161b  NOTES_nemotron.md, raw_retime/conditions.log, only snapshot; runner file sha256 fixed in nemotron_backend.py yes
+mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit                e9675aa3ca5f900ccef55267914466d55ab325fa  only snapshot (created 2026-12-06 15:56, before the LLM runs); hub main today, last changed 2025-08-06  yes
+microsoft/deberta-v3-base                                     8ccc9b6f36199bec6961081d44eb72fb3f7353f3  only main snapshot (pytorch_model.bin, created 2026-12-06 15:57); offline default load and --revision    yes, with one caveat
+                                                                                                        give identical weights (probe, analysis/pre_repro/deberta_probe.py). A second snapshot, de19fe7 (PR #14
+                                                                                                        safetensors conversion), holds tensors identical to the .bin (deberta_probe2.py), so either source gives
+                                                                                                        the same model; which file the 2026-12-06 training read is not recorded
+
+== Data files (sha256 are checked in data.py; the sources below were re-downloaded and compared)
+file                    sha256                                                            source pinned in data.py                                                                               proven
+banking77_test.csv      d12d6e3bc4c3103966ae786dc435913c0c563dfa328f5a3646d0e62cfeeb474d  github PolyAI-LDN/task-specific-datasets @ 9d081458ff52e53cf7e848f414e6e9344e4e6696 (last commit touching the file; master serves the same bytes)  yes (file identical)
+banking77_train.csv     b06e26ac675513959a63135f11b94ea7786ed02da65db93a5650d8838cbc664b  same commit                                                                                           yes
+sst5_test.jsonl         1384216112a34f3d70b6fa210762f3399bb080410c0456ac6e54a5cb413f04b2  hf datasets SetFit/sst5 @ e51bdcd8cd3a30da231967c1a249ba59361279a3 (main today; /resolve/main/ serves the same bytes)  yes (file identical)
+boolq_dev.jsonl         e91f4d4edb2f9b9a340ce3f43a34438e7bdf682757996f4cffd920964a829c38  built from hf datasets google/boolq @ 35b264d03638db9f4ce671b711558bf7ff0f80d5 (validation) with datasets 5.2.0; the original storage.googleapis.com/boolq/dev.jsonl answers 403 and has a different layout   yes (file identical; HF cache holds that commit)
+clinc150_plus.jsonl     92e9ff335acd3a7f305d9f94e94c281bf96ae55faf559c5455b3c8f1eab61455  built from hf datasets clinc/clinc_oos, config plus @ 155b9c710419136e17307b80d0a13e68cd46b4ec with datasets 5.2.0   yes (file identical; HF cache holds that commit)
+Rebuilding all five from these sources into an empty folder reproduced the five sums (analysis/pre_repro/datacheck).
+
+== Clef-flash local conversions (convert_clef.sh)
+Command: mlx-decision convert -m <snapshot folder of the pinned clef-flash commit> -q [--bits 4] -o ./clef-flash-q8 | ./clef-flash-q4
+The archived copies were made from the repo id (RUN_NOTES step 3); only the "source" field of mlx_decision.json differs when converting from a folder.
+Rebuilding both from the pinned snapshot gave the same sha256 for every file except mlx_decision.json (analysis/pre_repro/convtest).
+sha256 of the archived copies (convert_clef.sh checks the files other than mlx_decision.json):
+bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a  clef-flash-q8/LICENSE
+fa1ca1820d11f8da419741d99ac39b53d6ed4d5b02ebc28cc9a19eaa811f4ea6  clef-flash-q8/config.json
+19cdcec8c81dc9212be320fff47462ab342fbc1278be4368fb3da71241cf5ba0  clef-flash-q8/joint_head.safetensors
+77efe959a38b5b17b241543e129e695f3c77465ece55a25985279bd8176279a0  clef-flash-q8/joint_head_config.json
+b0a6b263564aed34ff03f55c4dddd74e1b77674dfaf137b38dea95b8cf293b45  clef-flash-q8/mlx_decision.json
+21a923959fdbaa5986a17d761ebfd2bf93ed920f089739371afb1c3899903fa4  clef-flash-q8/model-00001-of-00002.safetensors
+d2e6f30886631441be09ae8b64075d52da04cbbe0a0d73c306ed38e959376b60  clef-flash-q8/model-00002-of-00002.safetensors
+4caab3b9e2391eb1c529be866c3f5eadc390028cb1c256dfcf35e2cdcc482cd5  clef-flash-q8/model-vision.safetensors
+3da746eeb6dfbc836b9a3de8618abea78d52c1db75bc941fa3a1f27c500b9e89  clef-flash-q8/model.safetensors.index.json
+d89ef49ce9cd37fbf510158e13c1ef063d9286411c1ec9049932dbe0487143b1  clef-flash-q8/processor_config.json
+06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523  clef-flash-q8/tokenizer.json
+bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a  clef-flash-q4/LICENSE
+b3700bd1b96010ed4970f84be28fd73bd30ed247e08e65357a0e15f8179b1d84  clef-flash-q4/config.json
+19cdcec8c81dc9212be320fff47462ab342fbc1278be4368fb3da71241cf5ba0  clef-flash-q4/joint_head.safetensors
+77efe959a38b5b17b241543e129e695f3c77465ece55a25985279bd8176279a0  clef-flash-q4/joint_head_config.json
+e460d33c21fc34462a2013d4e9f160375b2dae666f2388d37b1c7d40d658f98b  clef-flash-q4/mlx_decision.json
+c7d3ec65d7cca79c134ffc02e1a80314516e3af4b14d4b2c708ca133994f1160  clef-flash-q4/model-00001-of-00001.safetensors
+4caab3b9e2391eb1c529be866c3f5eadc390028cb1c256dfcf35e2cdcc482cd5  clef-flash-q4/model-vision.safetensors
+e31476eebc02a9f382f2fa161f226763f3df171522fa7cfdf4c411d859cfe229  clef-flash-q4/model.safetensors.index.json
+d89ef49ce9cd37fbf510158e13c1ef063d9286411c1ec9049932dbe0487143b1  clef-flash-q4/processor_config.json
+06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523  clef-flash-q4/tokenizer.json

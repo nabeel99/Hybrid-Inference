@@ -1,0 +1,13 @@
+# analyze.py: full transitive pin. Source: uv script env analyze-3c9d156f3de83b4a (env that produced the current analysis outputs (recreated 2026-12-16 14:44); differs from the 2026-12-06 env only in pyparsing 3.3.4 vs 3.3.3).
+# uv 0.13.5, CPython 3.12.15. Frozen with `uv pip freeze`; see MODELS.txt for the provenance table.
+contourpy==1.4.0
+cycler==0.12.1
+fonttools==4.69.1
+kiwisolver==1.5.1
+matplotlib==3.11.2
+numpy==2.5.5
+packaging==26.4
+pillow==13.0.0
+pyparsing==3.3.4
+python-dateutil==4.0.0
+tzdata==2026.6
