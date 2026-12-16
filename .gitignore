@@ -29,3 +29,6 @@ lora_data/
 synthetic/
 analysis/
 figures/
+
+# Signed declaration: kept locally and in zips, never pushed
+UNIBAS_Declaration.pdf
