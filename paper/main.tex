@@ -1,0 +1,479 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+
+% Allow long URLs to wrap cleanly
+\makeatletter
+\g@addto@macro{\UrlBreaks}{\do\/\do-\do_\do.}
+\makeatother
+
+% Keep floats close to their sections
+\renewcommand{\topfraction}{0.92}
+\renewcommand{\bottomfraction}{0.85}
+\renewcommand{\textfraction}{0.07}
+\renewcommand{\floatpagefraction}{0.75}
+\setcounter{topnumber}{3}
+\setcounter{bottomnumber}{2}
+\setcounter{totalnumber}{4}
+\clubpenalty=10000
+\widowpenalty=10000
+
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+
+\title{Decision Models as a Routing Layer in Front of a Local LLM:\\
+A Study of Hybrid Inference on a Laptop}
+\author{Nabeel Naveed\\
+Department of Mathematics and Computer Science, University of Basel}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+% ============================================================================
+% ABSTRACT (~150 words)
+% ============================================================================
+\begin{abstract}
+Many local language-model tasks do not need free-form generation at all; they only ask the model to pick one label from a fixed list. We test whether placing a confidence-gated decision model in front of a local large language model (LLM) on an Apple silicon laptop lets routine queries skip the LLM without hurting accuracy. At a 10\% calibration target, GLiDE-9B and Clef-flash 9B both avoid over 91\% of fallback calls on intent routing and yes/no classification while beating the 30B LLM alone. On fine-grained sentiment (SST-5), however, no model avoids any calls. Skipping calls also does not imply faster execution: in serial replay, every 8B--9B decision model runs slower than calling the local 4-bit Mixture-of-Experts (MoE) 30B fallback directly, whereas fine-tuned DeBERTa-v3 runs $11.69\times$ faster on BANKING77. Finally, GLiDE-9B handles reversed options much better than Clef-flash 9B, low-rank adaptation (LoRA) closes most of Qwen3-4B's gap, and 4-bit Qwen3-4B benefits from refitting its gate.
+\end{abstract}
+
+% ============================================================================
+% 1. INTRODUCTION (~350 words)
+% ============================================================================
+\section{Introduction}
+
+Not every task given to a large language model (LLM) requires writing out a free-form answer. Routing a customer message to a support handler, answering a yes/no question about a short passage, or picking a sentiment rating all reduce to choosing one option from a fixed list. A generative LLM handles these jobs by decoding an answer token, while a dedicated decision model scores the candidate choices directly without generating text. Dropping decoding saves generation steps, though the model still has to encode the prompt and options. On a single laptop, whether adding a decision model actually saves wall-clock time therefore depends on how expensive that first pass is on every request and how often uncertain queries still fall back to the LLM.
+
+In this study, we test a two-stage cascade running entirely on one laptop, building on prior work in selective classification and LLM routing~\cite{geifman2017,chen2024,ding2024}. Rather than training a separate router, we threshold the first stage's own temperature-scaled confidence. Confident answers return right away; uncertain ones go to a local 4-bit Mixture-of-Experts (MoE) generative fallback (Qwen3-30B-A3B). Because avoided calls and wall-clock time can diverge sharply on local hardware, we report call avoidance, hybrid accuracy, and serial replay speed separately.
+
+We compare three purpose-built decision models (Clef-flash 9B, GLiDE-9B, and Laya 421M), an 8-bit Nemotron-8B build, a training-free Qwen3-4B next-letter readout, and a fine-tuned DeBERTa-v3 classifier on BANKING77. Our experiments address four questions:
+
+\begin{enumerate}[label=\textbf{RQ\arabic*.},leftmargin=1.2cm,itemsep=2pt]
+    \item How do the first-stage models compare on standalone accuracy, calibration, latency, and sensitivity to reversing option order?
+    \item How many fallback calls does a calibrated gate avoid, and what does that give in realised error, hybrid accuracy, and replay speed versus calling the LLM alone?
+    \item On BANKING77, how does training-free option rotation compare with low-rank adaptation (LoRA) across labelled data budgets?
+    \item On BANKING77, how does quantising Qwen3-4B and Clef-flash affect stability and routing, and when should we refit the gate?
+\end{enumerate}
+
+Taken together, these experiments provide a matched single-machine evaluation of local decision-model cascades on Apple silicon, including an explicit out-of-scope (OOS) intent task, a comparison against locally adapted LLMs, and a check on gate transfer after quantisation.
+
+% ============================================================================
+% 2. RELATED WORK (~600 words; 12 research publications matching Table 1)
+% ============================================================================
+\section{Related Work}\label{sec:related}
+
+This work draws on four areas: selective classification and LLM cascades, recent benchmarks of purpose-built decision models, option scoring and LoRA adaptation, and confidence calibration after quantisation. Table~\ref{tab:related} lists the twelve papers discussed below and notes how our setup differs from each.
+
+\paragraph{Selective classification and cascades.}
+Geifman and El-Yaniv~\cite{geifman2017} framed selective prediction around two quantities: coverage (how many inputs a model chooses to answer) and selective risk (its error rate on those answered inputs). High accuracy on accepted examples is easy if the model abstains on nearly everything, so both numbers have to be read together. Later work brought this idea to LLM serving. FrugalGPT~\cite{chen2024} sends queries down a chain of increasingly expensive API models and trains a separate scoring model to decide when an output needs escalation. Hybrid LLM~\cite{ding2024} instead trains an external router to predict whether a small model will match a large one before generation. Our cascade differs in two ways. We do not train an auxiliary router; we threshold the first stage's own recalibrated confidence. Also, FrugalGPT optimises cloud API bills, whereas our local replay tracks wall-clock time on one laptop, where the first stage runs on every request regardless of whether the fallback is called. That cost structure explains why avoiding nearly all fallback calls can still make inference slower.
+
+\paragraph{Decision-model benchmarks.}
+Two recent papers look directly at dedicated decision models. Rafe and Das~\cite{rafe2026} compare typed decision models against supervised classifiers and generative LLMs across cloud GPUs and hosted endpoints, including CLINC150 with an explicit OOS option. They apply a formal risk-control procedure across mixed hardware and do not test local gate transfer under quantisation. Closer to our setting, Narkhede~\cite{narkhede2026} examines Laya's confidence calibration on CLINC150 OOS queries and replays a Laya-to-Qwen3-8B cascade on a laptop GPU. In Narkhede's setup, however, the second stage can also abstain, and speed gains are reconstructed rather than measured across several competing decision architectures. Here, the fallback answers every deferral, letting us compare different first stages side by side under one shared fallback.
+
+\paragraph{Option scoring, adaptation, and order effects.}
+General-purpose LLMs can be used as closed-choice classifiers without changing their architecture. Li and Wagle~\cite{li2026} score candidate option suffixes over a shared prompt and fine-tune LLMs with a discrimination loss plus divergence anchors to preserve fluency. We test a simpler local approach: reading single-letter next-token probabilities from Qwen3-4B and adapting it with standard LoRA~\cite{hu2022}, which freezes the base weights and trains low-rank adapters. Multiple-choice prompts are also known to suffer from layout bias. Zheng et al.~\cite{zheng2024} showed that LLMs often favour specific option letters regardless of the text next to them. A next-letter readout inherits that bias directly, and typed decision models can still show order sensitivity if their encoder treats option position differently; we check both by reversing the encoded option sequence.
+
+\paragraph{Calibration and quantisation.}
+Confidence gating only works when predicted probabilities roughly match true error rates. Guo et al.~\cite{guo2017} showed that neural networks tend to be overconfident and that fitting a single scalar temperature on validation data improves calibration without changing top-1 labels. Weight quantisation adds another possible source of shift. Proskurina et al.~\cite{proskurina2024} tracked shifts in true-label probabilities under post-training quantisation, and Shewale et al.~\cite{shewale2026} found a ``vulnerability window'' in quantised reward models where low-margin decisions flip at much higher rates. Most closely related to RQ4, Blagojevich and Sunderland~\cite{blagojevich2026} measured bit-width flip rates in Clef models alongside drift from engines, kernels, and batching. We build on that by testing whether a routing gate fitted at 16-bit still holds at 8-bit and 4-bit, or whether temperature and cutoff need refitting.
+
+\begin{table}[!htbp]
+\centering
+\caption{Overview of the twelve publications reviewed in Section~\ref{sec:related} and how they differ from our study.}
+\label{tab:related}
+\footnotesize
+\begin{tabular}{L{2.9cm} L{3.3cm} L{3.7cm} L{4.0cm}}
+\toprule
+Publication & Method & Main Contribution & Difference from This Study \\
+\midrule
+Geifman \& El-Yaniv~\cite{geifman2017} & Selective classification & Risk--coverage framework for neural networks & Abstains instead of deferring to a fallback LLM \\
+Chen et al.~\cite{chen2024} & FrugalGPT cascade & Learned scorer over API-priced LLM tiers & Optimises cloud API cost; uses a separate scorer \\
+Ding et al.~\cite{ding2024} & Hybrid LLM routing & Trained router predicting small--large quality gap & Trains an external router between generative LLMs \\
+Rafe \& Das~\cite{rafe2026} & Decision-model benchmark & Typed scorers vs.\ classifiers and LLMs with OOS & Mixed cloud/hosted setup; no quantised gate sweep \\
+Narkhede~\cite{narkhede2026} & Laya cascade \& audit & Laptop replay and OOS confidence audit & Single first stage; allows second-stage abstention \\
+Li \& Wagle~\cite{li2026} & Suffix scoring + anchored LoRA & Adapts LLMs into decision scorers & Suffix scoring with fluency anchors, not letter readout \\
+Hu et al.~\cite{hu2022} & LoRA adapters & Parameter-efficient fine-tuning of frozen LLMs & Adaptation method only; no calibrated routing \\
+Zheng et al.~\cite{zheng2024} & Multiple-choice order audit & Isolates selection bias toward option letters & Focuses on generative LLMs, not typed decision models \\
+Guo et al.~\cite{guo2017} & Temperature scaling & Post-hoc scalar calibration for neural networks & Calibration method only; no cascade thresholds \\
+Proskurina et al.~\cite{proskurina2024} & Quantisation confidence audit & Tracks true-label confidence under post-training quantisation & Looks at true-label probability, not max-score gates \\
+Shewale et al.~\cite{shewale2026} & Quantised reward instability & Shows low-margin predictions flip most at low bit & Evaluates reward judges, not local routing cascades \\
+Blagojevich \& Sunderland~\cite{blagojevich2026} & Clef precision \& engine audit & Separates bit-width flips from engine/kernel drift & Does not test transferred routing gates \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ============================================================================
+% 3. METHODS AND MATERIALS (~950 words)
+% ============================================================================
+\section{Methods and Materials}
+
+All experiments ran locally on one MacBook Pro with an Apple M4 Max chip. Every first-stage model and precision setting saw identical request splits per task and seed through a scripted Python and shell pipeline.
+
+\subsection{Tasks and Evaluation Splits}
+We picked four closed-choice benchmarks covering intent routing, yes/no reading comprehension, five-class sentiment, and out-of-scope detection. On BANKING77~\cite{casanueva2020}, we sample 20 banking intents per seed (seeds 0--2) and evaluate on their official test queries, while supervised models train on the matching official training rows. For BoolQ~\cite{clark2019}, we take yes/no passage--question pairs from the official validation split (seed 0), and for SST-5~\cite{socher2013}, test-split sentences labelled across five ordered sentiment classes (seed 0). On CLINC150~\cite{larson2019}, we use the \texttt{clinc\_oos} \emph{plus} split across seeds 0--2, combining sampled in-scope test rows with the labelled OOS rows. Unsampled intents are dropped rather than relabelled, the same OOS pool repeats in every seed, and predicting the explicit OOS label counts as an accepted answer rather than a deferral.
+
+Within each class and subset, requests sorted by a stable hashed ID alternate between a calibration half and a test half. Each half holds 400 requests per seed for BANKING77, 300 for BoolQ, 785 for CLINC150, and 299 in the SST-5 test half. Because CLINC150 seeds share OOS queries (and BoolQ ID splits do not keep shared passages together), seeds are not independent draws.
+
+\subsection{Models, Scoring Interfaces, and Fallback}
+We test six first-stage models against one shared local fallback. The three main purpose-built decision models, Clef-flash 9B~\cite{clef2026}, GLiDE-9B~\cite{glide2026}, and Laya 421M~\cite{laya2026}, run through \texttt{mlx-decision}~\cite{mlxdecision2026}, which takes a typed choice list plus task instructions and returns one score per option. We also include Nemotron-8B~\cite{nemotron2026}, a third-party 8-bit MLX build evaluated through its bundled runner as an extra decision-model check.
+
+For a training-free small-LLM baseline, we use Qwen3-4B-Instruct~\cite{qwen4b2026,qwen32025}. Each prompt uses the chat template with a letter before each option and a prefilled \texttt{Answer:} prefix. For every valid letter, we sum next-token probabilities of its bare and space-prefixed single-token forms, normalise over the offered options, and take the largest probability as confidence. On BANKING77 only, we fine-tune DeBERTa-v3-base~\cite{he2021,deberta2021} in full precision with AdamW on a fixed schedule, feeding raw user text (with no option prompt) into a linear head. DeBERTa runs on PyTorch over Metal Performance Shaders; all other models run on MLX~\cite{mlx2023}.
+
+Deferred queries go to \texttt{Qwen3-30B-A3B-Instruct-2507-4bit}~\cite{qwen30b2026}, a 4-bit Mixture-of-Experts (MoE) model generating freely up to a fixed token cap without the \texttt{Answer:} prefill. A parser extracts the first standalone valid letter, falling back to a unique option name or, on CLINC150, a recognised refusal phrase mapped to OOS; unparseable outputs are marked wrong.
+
+\subsection{Order Sensitivity, Adaptation, and Quantisation}
+Order sensitivity is the share of requests whose predicted label changes when the option list is reversed. Because \texttt{mlx-decision} sorts Clef-flash options alphabetically by default, we bypassed that sorting step and verified directly that encoded options were reversed for Clef-flash, GLiDE-9B, and Nemotron-8B.
+
+For RQ3 on BANKING77, \emph{option rotation} averages remapped Qwen3-4B probabilities across four cyclic option shifts (four forward passes per request). \emph{LoRA adaptation} trains \texttt{bfloat16} adapters on the canonical order, masking prompt tokens from the loss so updates apply only to \texttt{Answer: <letter>}. Holding out a validation slice, we sweep nested budgets of up to 10 per intent, 50 per intent, and the full remaining pool ($\approx 130$ per intent) at a fixed epoch count.
+
+For RQ4, we sweep BANKING77 at 16-, 8-, and 4-bit for Qwen3-4B (preconverted \texttt{mlx-community} builds) and Clef-flash 9B (local MLX affine quantisation of the text backbone, leaving the decision head and vision tower unquantised). Peak memory was not logged. GLiDE-9B (16-bit) and Nemotron-8B (8-bit) ran only at their released precisions.
+
+\subsection{Calibration, Routing Gate, and Timing Replay}\label{sec:calib}
+For every model, setting, and seed, we fit a positive temperature $T$ on the calibration half via grid search minimising negative log-likelihood. On that same half, we group exact confidence ties and scan cutoffs from highest to lowest recalibrated confidence. We then pick the highest-coverage cutoff satisfying the add-one rule in Eq.~\eqref{eq:addone}:
+\begin{equation}\label{eq:addone}
+    \frac{e + 1}{n + 1} \le \alpha,
+\end{equation}
+where $n$ requests are accepted, $e$ are wrong, and $\alpha \in \{5\%, 10\%\}$ is the target error rate. Adding one keeps the gate from picking a threshold off a few lucky examples, though it is an empirical heuristic rather than a formal test-time guarantee. If no cutoff qualifies, the gate defers everything.
+
+On the test half, \emph{coverage} (calls avoided) is the share answered by the first stage, \emph{accepted error} is the error rate on that share, and \emph{hybrid accuracy} combines accepted answers with fallback answers on deferrals. In RQ4, \textbf{Policy~A} reuses 16-bit $T$ and cutoff, \textbf{Policy~B} refits $T$ on the quantised calibration half while keeping the 16-bit cutoff, and \textbf{Policy~C} refits both.
+
+Each query is timed alone (excluding model loading; MLX models skip one warm-up call). Serial offline replay computes speed-up as total LLM-only time divided by first-stage time across all test queries plus fallback time on deferrals; ratios below $1.0\times$ mean a net slowdown even when most calls are avoided. First-stage latencies for Clef-flash 9B (16-bit), GLiDE-9B, and Nemotron-8B were re-measured in one session on 16 December 2026 after a quiet-machine check before each run (no local LLM server, browser, or messaging apps open, and a low load average). Their predictions came out bit-identical to the original runs. LLM-only times and all RQ4 timings come from the original session, so speed-ups for these three models pair re-timed first-stage latencies with archived fallback times.
+
+\subsection{Metrics and Uncertainty}
+We report test-half accuracy, raw and recalibrated Expected Calibration Error (ECE) over equal-width bins, and Area Under the Risk--Coverage Curve (AURC) on recalibrated scores. Median latency, order-reversal rates, and margin-quintile flips use full scored runs. Error bars show 95\% within-seed bootstrap confidence intervals (CIs, gates fixed) or 95\% Wilson intervals for flip rates. On CLINC150, where OOS queries repeat across seeds, we also run a paired bootstrap over unique request IDs across seeds for hybrid accuracy gains over the fallback.
+
+% ============================================================================
+% 4. RESULTS (~775 words)
+% ============================================================================
+\section{Results}
+
+\subsection{RQ1: First-Stage Accuracy, Calibration, Latency, and Order Sensitivity}
+Table~\ref{tab:rq1} gives standalone results across all four tasks. No single model wins everywhere: Clef-flash 9B leads on BANKING77 (98.3\%), while GLiDE-9B leads on BoolQ (91.3\%), SST-5 (62.5\%), and CLINC150 (96.2\%, 6.1 points ahead of Clef-flash). Nemotron-8B tracks GLiDE-9B on the first three tasks before dropping to 77.7\% on CLINC150 (Section~\ref{sec:rq2}). Fine-tuned DeBERTa-v3 nearly matches Clef-flash on BANKING77 (97.5\%) at $45\times$ lower latency (14\,ms vs.\ 627\,ms), while Laya 421M is just as fast (10--17\,ms) but much less accurate.
+
+Raw calibration also splits by task (GLiDE-9B on BoolQ and SST-5; Clef-flash on BANKING77 and CLINC150). After temperature scaling (not tabulated), Qwen3-4B beats Clef-flash on recalibrated ECE for BoolQ (0.030 vs.\ 0.034) and CLINC150 (0.037 vs.\ 0.051).
+
+Reversing encoded options shows a clear gap in stability. Clef-flash flips 11.4\% on CLINC150 and 5.3\% on SST-5 (staying at 0.7\%, 0.6\%, and 0.7\% across 16-, 8-, and 4-bit BANKING77), whereas GLiDE-9B stays at or below 2.8\% everywhere and flips 1.1\% on CLINC150. Laya and Qwen3-4B flip 16\%--33\% on multi-class tasks.
+
+\begin{table}[!htbp]
+\centering
+\caption{First-stage standalone performance at reference precision. Accuracy and raw ECE use test halves; median latency and matched order-reversal flips use full runs. Bold marks the best accuracy, raw ECE, and latency per task. Clef-flash 9B, GLiDE-9B, and Nemotron-8B latencies come from the re-timing session in Section~\ref{sec:calib}; RQ4 keeps original-session timings.}
+\label{tab:rq1}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{llrrrr}
+\toprule
+Task & Model & Acc.\ (\%) & Raw ECE & Latency (ms) & Flips (\%) \\
+\midrule
+\multirow{6}{*}{BANKING77}
+  & Clef-flash 9B & \textbf{98.3} & \textbf{0.022} & 627 & 0.7 \\
+  & DeBERTa-v3 (fine-tuned) & 97.5 & 0.025 & \textbf{14} & -- \\
+  & GLiDE-9B & 96.0 & 0.045 & 454 & 0.9 \\
+  & Laya 421M & 67.8 & 0.258 & 17 & 16.3 \\
+  & Nemotron-8B (8-bit) & 96.2 & 0.026 & 745 & 0.8 \\
+  & Qwen3-4B (training-free) & 74.9 & 0.237 & 299 & 16.2 \\
+\midrule
+\multirow{5}{*}{BoolQ}
+  & Clef-flash 9B & 90.7 & 0.052 & 368 & 1.0 \\
+  & GLiDE-9B & \textbf{91.3} & \textbf{0.029} & 306 & 1.0 \\
+  & Laya 421M & 82.7 & 0.120 & \textbf{16} & 0.8 \\
+  & Nemotron-8B (8-bit) & \textbf{91.3} & 0.061 & 338 & 0.5 \\
+  & Qwen3-4B (training-free) & 87.3 & 0.121 & 144 & 4.3 \\
+\midrule
+\multirow{5}{*}{SST-5}
+  & Clef-flash 9B & 58.5 & 0.127 & 314 & 5.3 \\
+  & GLiDE-9B & \textbf{62.5} & \textbf{0.062} & 188 & 2.8 \\
+  & Laya 421M & 51.5 & 0.106 & \textbf{10} & 32.7 \\
+  & Nemotron-8B (8-bit) & 59.5 & 0.210 & 280 & 7.0 \\
+  & Qwen3-4B (training-free) & 44.5 & 0.523 & 83 & 16.8 \\
+\midrule
+\multirow{5}{*}{CLINC150 + OOS}
+  & Clef-flash 9B & 90.1 & \textbf{0.062} & 570 & 11.4 \\
+  & GLiDE-9B & \textbf{96.2} & 0.073 & 385 & 1.1 \\
+  & Laya 421M & 39.2 & 0.442 & \textbf{17} & 25.7 \\
+  & Nemotron-8B (8-bit) & 77.7 & 0.179 & 665 & 7.2 \\
+  & Qwen3-4B (training-free) & 76.6 & 0.214 & 144 & 21.5 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{RQ2: Calls Avoided, Realised Error, and Replay Speed}\label{sec:rq2}
+In the cascade runs (Figure~\ref{fig:rq2}, Table~\ref{tab:rq2}), avoiding LLM calls and speeding up inference come completely apart. At $\alpha = 10\%$, Clef-flash 9B and GLiDE-9B skip 91\%--100\% of fallback calls on BANKING77, BoolQ, and CLINC150 while beating the 30B LLM on accuracy. Yet every 8B--9B model still runs roughly $2\times$--$4.5\times$ slower in serial replay than calling the local MoE fallback directly ($0.22\times$--$0.49\times$). Fine-tuned DeBERTa-v3 skips the same 99.8\% of BANKING77 calls (2.3\% accepted error vs.\ 1.6\% for Clef-flash) and runs $11.69\times$ faster. Laya 421M also speeds up three tasks (up to $3.00\times$ on BoolQ), though its weaker accuracy leaves hybrid accuracy slightly below the fallback.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.86\linewidth]{figures/fig4_hybrid_tradeoff.pdf}
+\caption{Hybrid accuracy versus LLM calls avoided across the four benchmarks. Dashed lines show fallback-only accuracy, markers show 10\% target test outcomes (Table~\ref{tab:rq2}) with 95\% bootstrap intervals, and curves trace retrospective pooled rankings. On SST-5 all markers sit at 0\%.}
+\label{fig:rq2}
+\end{figure}
+
+On SST-5, the gate never fires. No model qualifies for a non-empty cutoff at either target, so every cascade defers 100\% of queries, matches the fallback's 48.5\% accuracy, and only adds latency. Across the original RQ2 setups, accepted error exceeded target in 5 of 16 non-empty settings at $\alpha = 5\%$ and 6 of 16 at $\alpha = 10\%$ (3 empty settings each). GLiDE-9B stayed within target in all 6 of its non-empty runs, and Nemotron-8B in 5 of 6.
+
+Breaking CLINC150 down by subgroup and seed shows what pooled numbers hide (Table~\ref{tab:clinc_split}). Clef-flash's 7.6\% pooled error masks near-perfect in-scope routing (0.4\% error) alongside 12.3\% error on OOS queries, and its hybrid accuracy falls below the fallback in seed~2. GLiDE-9B avoids both problems, holding OOS error to 4.9\% and beating the fallback on all three seeds (paired gain of $+19.02$ points, 95\% CI $[+17.36, +20.62]$, vs.\ $+14.65$, $[+13.02, +16.24]$, for Clef-flash). Nemotron-8B matches GLiDE-9B on seeds~1 and~2, then drops to 38.5\% coverage on seed~0. Inspecting seed~0 explains why: that draw included the generic intents \texttt{maybe} and \texttt{yes}, and Nemotron routed most OOS queries into \texttt{maybe} (reproducing identically on re-runs).
+
+\begin{table}[!htbp]
+\centering
+\caption{Test-half cascade outcomes at the 10\% target. Speed-up compares LLM-only time against serial offline replay; for Clef-flash 9B, GLiDE-9B, and Nemotron-8B, re-timed first-stage times are paired with original-session LLM-only times.}
+\label{tab:rq2}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{llrrrr}
+\toprule
+Task & Model & Avoided (\%) & Hybrid (\%) & LLM (\%) & Speed-up \\
+\midrule
+\multirow{10}{*}{BANKING77}
+  & Clef-flash 9B & 99.8 & 98.2 & 80.2 & $0.26\times$ \\
+  & DeBERTa-v3 (fine-tuned) & 99.8 & 97.5 & 80.2 & $11.69\times$ \\
+  & GLiDE-9B & 99.6 & 95.8 & 80.2 & $0.36\times$ \\
+  & Laya 421M & 49.9 & 79.3 & 80.2 & $1.65\times$ \\
+  & Nemotron-8B (8-bit) & 99.8 & 96.0 & 80.2 & $0.22\times$ \\
+  & Qwen3-4B (training-free) & 53.7 & 79.4 & 80.2 & $0.32\times$ \\
+  & Qwen3-4B LoRA (10/intent) & 94.1 & 87.4 & 80.2 & $1.02\times$ \\
+  & Qwen3-4B LoRA (50/intent) & 98.9 & 92.7 & 80.2 & $1.07\times$ \\
+  & Qwen3-4B LoRA (all) & 99.5 & 95.4 & 80.2 & $1.08\times$ \\
+  & Qwen3-4B + option rotation & 72.8 & 79.5 & 80.2 & $0.26\times$ \\
+\midrule
+\multirow{5}{*}{BoolQ}
+  & Clef-flash 9B & 98.3 & 90.7 & 90.3 & $0.44\times$ \\
+  & GLiDE-9B & 100.0 & 91.3 & 90.3 & $0.49\times$ \\
+  & Laya 421M & 77.7 & 86.7 & 90.3 & $3.00\times$ \\
+  & Nemotron-8B (8-bit) & 100.0 & 91.3 & 90.3 & $0.49\times$ \\
+  & Qwen3-4B (training-free) & 80.7 & 89.7 & 90.3 & $0.90\times$ \\
+\midrule
+\multirow{5}{*}{CLINC150 + OOS}
+  & Clef-flash 9B & 91.4 & 91.8 & 77.2 & $0.27\times$ \\
+  & GLiDE-9B & 99.8 & 96.2 & 77.2 & $0.43\times$ \\
+  & Laya 421M & 34.6 & 76.7 & 77.2 & $1.31\times$ \\
+  & Nemotron-8B (8-bit) & 79.4 & 82.2 & 77.2 & $0.24\times$ \\
+  & Qwen3-4B (training-free) & 44.9 & 77.1 & 77.2 & $0.70\times$ \\
+\midrule
+\multirow{5}{*}{SST-5}
+  & Clef-flash 9B & 0.0 & 48.5 & 48.5 & $0.28\times$ \\
+  & GLiDE-9B & 0.0 & 48.5 & 48.5 & $0.40\times$ \\
+  & Laya 421M & 0.0 & 48.5 & 48.5 & $0.92\times$ \\
+  & Nemotron-8B (8-bit) & 0.0 & 48.5 & 48.5 & $0.32\times$ \\
+  & Qwen3-4B (training-free) & 0.0 & 48.5 & 48.5 & $0.60\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!htbp]
+\centering
+\caption{CLINC150 subgroup and per-seed breakdown at the 10\% target (785 test rows per seed). Subgroup entries give coverage / accepted error (\%); fallback-only accuracy is 56.7\%, 85.1\%, and 89.7\% on seeds 0, 1, and 2.}
+\label{tab:clinc_split}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lccccc}
+\toprule
+Model & Pooled & In-scope & OOS & Seed 0/1/2 cov. & Seed 0/1/2 acc. \\
+\midrule
+Clef-flash 9B & 91.4/7.6 & 99.9/0.4 & 86.5/12.3 & 99.9/100.0/74.3 & 93.9/93.9/87.6 \\
+GLiDE-9B & 99.8/3.7 & 100.0/1.5 & 99.7/4.9 & 99.6/100.0/99.7 & 96.6/96.4/95.5 \\
+Nemotron-8B (8-bit) & 79.4/5.5 & 98.9/1.2 & 68.3/9.1 & 38.5/99.9/100.0 & 56.6/96.7/93.4 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{RQ3: Option Rotation vs.\ Low-Rank Adaptation}
+On BANKING77, LoRA fine-tuning easily beats prompt-level option rotation and closes most of the gap to the 9B decision models (Table~\ref{tab:rq3}). Averaging Qwen3-4B across four rotated option orders only moves accuracy from 74.9\% to 77.6\% and trims raw ECE (0.237 to 0.138), while four forward passes slow replay from $0.32\times$ to $0.26\times$.
+
+LoRA improves accuracy, calibration, and speed together. Ten examples per intent lift accuracy to 87.2\% and push replay slightly past break-even ($1.02\times$). Fifty examples reach 92.2\% and match Clef-flash's raw ECE (0.022, though Clef-flash still calibrates tighter afterward at 0.008 vs.\ 0.024). Training on the full pool brings Qwen3-4B to 95.4\% accuracy, avoiding 96.0\% of calls at 2.6\% error ($\alpha = 5\%$) and 99.5\% at 4.4\% error ($\alpha = 10\%$) at $1.08\times$ speed.
+
+\begin{table}[!htbp]
+\centering
+\caption{BANKING77 test-half comparison of Qwen3-4B readout variants against the decision models and fine-tuned DeBERTa-v3.}
+\label{tab:rq3}
+\footnotesize
+\begin{tabular}{lrrr}
+\toprule
+Variant & Acc.\ (\%) & Raw ECE & AURC \\
+\midrule
+Qwen3-4B (training-free) & 74.9 & 0.237 & 0.099 \\
+Qwen3-4B + option rotation & 77.6 & 0.138 & 0.078 \\
+Qwen3-4B LoRA, 10/intent & 87.2 & 0.037 & 0.023 \\
+Qwen3-4B LoRA, 50/intent & 92.2 & 0.022 & 0.011 \\
+Qwen3-4B LoRA, all ($\approx 130$/intent) & 95.4 & 0.012 & 0.006 \\
+\midrule
+Clef-flash 9B & 98.3 & 0.022 & 0.003 \\
+GLiDE-9B & 96.0 & 0.045 & 0.004 \\
+Nemotron-8B (8-bit) & 96.2 & 0.026 & 0.005 \\
+DeBERTa-v3 (fine-tuned) & 97.5 & 0.025 & 0.003 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{RQ4: Quantisation and Gate Transfer}
+Weight quantisation affects Clef-flash 9B and Qwen3-4B very differently (Figure~\ref{fig:rq4_flips}, Tables~\ref{tab:rq4_prec} and~\ref{tab:rq4_gates}). Compressing Clef-flash to 4-bit changes almost nothing: 0.2\% of answers flip, accuracy stays at 98.2\%, and calibration and AURC stay flat. All three transfer policies give the same routing result (99.8\% coverage, 1.6\% error), though latency rises slightly from 627\,ms to 681\,ms (likely dequantisation overhead).
+
+On Qwen3-4B, 4-bit cuts latency more than in half (299\,ms to 132\,ms) with steady aggregate accuracy (74.6\% vs.\ 74.9\%), yet 6.2\% of answers flip, almost all in the lowest margin quintile (Figure~\ref{fig:rq4_flips}). Reusing the 16-bit gate (Policy~A) pushes 4-bit error to 11.6\% at $\alpha = 10\%$ (Table~\ref{tab:rq4_gates}) and 5.4\% (35.6\% coverage) at $\alpha = 5\%$. Refitting $T$ alone (Policy~B) pulls error down (10.4\% at $\alpha = 10\%$; 3.3\% at 22.4\% coverage for $\alpha = 5\%$), and refitting both (Policy~C) recovers coverage at $\alpha = 5\%$ (32.2\% at 4.1\% error). Since Qwen3-4B still edges past 10\% across precisions, quantised gates need a held-out check.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.86\linewidth]{figures/fig3_flips_by_margin.pdf}
+\caption{BANKING77 prediction flips relative to 16-bit on full matched runs, split by the 16-bit log-probability margin quintile (95\% Wilson intervals). Nearly all 4-bit flips occur in the lowest-margin quintile.}
+\label{fig:rq4_flips}
+\end{figure}
+
+\begin{table}[!htbp]
+\centering
+\caption{BANKING77 precision sweep on test halves. Dashes mark the 16-bit reference runs.}
+\label{tab:rq4_prec}
+\footnotesize
+\begin{tabular}{llrrrrr}
+\toprule
+Model & Precision & Acc.\ (\%) & ECE raw & ECE recal. & AURC & Flips vs.\ 16-bit (\%) \\
+\midrule
+\multirow{3}{*}{Qwen3-4B (training-free)}
+  & 16-bit & 74.9 & 0.237 & 0.046 & 0.099 & -- \\
+  & 8-bit & 75.2 & 0.239 & 0.047 & 0.100 & 0.6 \\
+  & 4-bit & 74.6 & 0.241 & 0.054 & 0.094 & 6.2 \\
+\midrule
+\multirow{3}{*}{Clef-flash 9B}
+  & 16-bit & 98.3 & 0.022 & 0.008 & 0.003 & -- \\
+  & 8-bit & 98.2 & 0.018 & 0.007 & 0.003 & 0.1 \\
+  & 4-bit & 98.2 & 0.021 & 0.008 & 0.003 & 0.2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!htbp]
+\centering
+\caption{BANKING77 gate-transfer outcomes after quantisation at $\alpha = 10\%$ (test-half coverage / realised error in \%). A: reuse 16-bit $T$ and cutoff; B: refit $T$ only; C: refit both $T$ and cutoff.}
+\label{tab:rq4_gates}
+\footnotesize
+\begin{tabular}{llcccccc}
+\toprule
+& & \multicolumn{2}{c}{A: Reuse} & \multicolumn{2}{c}{B: Recalibrate} & \multicolumn{2}{c}{C: Re-threshold} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}
+Model & Precision & Cov. & Err. & Cov. & Err. & Cov. & Err. \\
+\midrule
+\multirow{3}{*}{Qwen3-4B (training-free)}
+  & 16-bit & 53.7 & 10.9 & 53.7 & 10.9 & 53.7 & 10.9 \\
+  & 8-bit & 51.6 & 10.2 & 52.9 & 10.7 & 52.8 & 10.6 \\
+  & 4-bit & 60.2 & 11.6 & 53.5 & 10.4 & 53.8 & 10.4 \\
+\midrule
+\multirow{3}{*}{Clef-flash 9B}
+  & 16-bit & 99.8 & 1.6 & 99.8 & 1.6 & 99.8 & 1.6 \\
+  & 8-bit & 99.9 & 1.8 & 99.9 & 1.8 & 100.0 & 1.8 \\
+  & 4-bit & 99.8 & 1.6 & 99.8 & 1.6 & 99.8 & 1.6 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ============================================================================
+% 5. CONCLUSIONS (~355 words)
+% ============================================================================
+\section{Conclusions}
+
+Putting a confidence-gated decision model in front of a local LLM only saves time when the first stage is much cheaper to run than the fallback. Dedicated 8B--9B models like GLiDE-9B and Clef-flash 9B reach high zero-shot accuracy and avoid over 91\% of fallback calls on intent routing and yes/no questions, yet both make serial inference slower than calling a fast local 4-bit MoE LLM directly. Any local cascade evaluation should therefore check both \emph{always-LLM} and \emph{always-first-stage} baselines. When labelled data and a fixed label list exist, a small supervised encoder like DeBERTa-v3 avoids the same 99.8\% of BANKING77 calls while running $11.69\times$ faster.
+
+Testing several decision models also stops us from generalising off one checkpoint. Clef-flash struggled on CLINC150 OOS queries (12.3\% error) and flipped 11.4\% of labels when option order was reversed, whereas GLiDE-9B kept OOS error at 4.9\% and stayed stable across all four tasks. Nemotron-8B's seed-0 drop shows another practical pitfall, label-set interference, where a broad label like \texttt{maybe} pulls in out-of-scope queries and crashes routing coverage. On noisy, subjective tasks like SST-5, confidence gating simply defers every request and adds latency for no gain.
+
+Where zero-shot accuracy is weak, lightweight LoRA fine-tuning beats prompt-level option rotation by a wide margin and turns Qwen3-4B into a workable BANKING77 router. Under 4-bit quantisation, high-margin models like Clef-flash keep their 16-bit gates almost unchanged, while weaker readouts like Qwen3-4B need their temperature and cutoff refitted on quantised calibration data.
+
+\paragraph{Limitations and future work.}
+Our speed-ups come from serial offline replay on one M4 Max laptop without tracking peak memory, model switching, batching, or thermal throttling. Even with the quiet-machine check before each re-timed run, the 1-minute load average still crossed 3.0 during or around 7 of the 24 runs. We also added the CLINC150 refusal rule post hoc after inspecting early fallback outputs, cannot rule out vendor training overlap with public benchmarks, and use the add-one rule as an empirical heuristic rather than a formal statistical bound. Follow-up work should benchmark live two-model residency against slower dense fallbacks, test quantised LoRA (QLoRA)~\cite{dettmers2023}, and evaluate distribution-free risk-control gates on passage-disjoint splits.
+
+% ============================================================================
+% BIBLIOGRAPHY (IEEE Format — excluded from word count)
+% ============================================================================
+\begin{thebibliography}{28}
+
+\bibitem{geifman2017}
+Y.~Geifman and R.~El-Yaniv, ``Selective classification for deep neural networks,'' in \emph{Adv. Neural Inf. Process. Syst. (NeurIPS)}, vol.~30, pp.~4878--4887, 2017.
+
+\bibitem{chen2024}
+L.~Chen, M.~Zaharia, and J.~Zou, ``FrugalGPT: How to use large language models while reducing cost and improving performance,'' \emph{Trans. Mach. Learn. Res.}, 2024.
+
+\bibitem{ding2024}
+D.~Ding, A.~Mallick, C.~Wang, R.~Sim, S.~Mukherjee, V.~R\"uhle, L.~V.~S. Lakshmanan, and A.~H. Awadallah, ``Hybrid LLM: Cost-efficient and quality-aware query routing,'' in \emph{Proc. Int. Conf. Learn. Represent. (ICLR)}, 2024.
+
+\bibitem{rafe2026}
+A.~Rafe and S.~Das, ``Benchmarking System One decision models against trained classifiers and language models for automated decision gates,'' Oct.~2026, arXiv:2610.00346.
+
+\bibitem{narkhede2026}
+N.~Narkhede, ``Confident, not calibrated: Auditing System-One decision models and LLMs for automated triage,'' Nov.~2026, arXiv:2612.00235.
+
+\bibitem{li2026}
+Y.~Li and J.~Wagle, ``LLM-as-Jev: LLMs are already Jev-style decision models when and how to fine-tune them,'' Oct.~2026, arXiv:2610.02076.
+
+\bibitem{hu2022}
+E.~J. Hu, Y.~Shen, P.~Wallis, Z.~Allen-Zhu, Y.~Li, S.~Wang, L.~Wang, and W.~Chen, ``LoRA: Low-rank adaptation of large language models,'' in \emph{Proc. Int. Conf. Learn. Represent. (ICLR)}, 2022.
+
+\bibitem{zheng2024}
+C.~Zheng, H.~Zhou, F.~Meng, J.~Zhou, and M.~Huang, ``Large language models are not robust multiple choice selectors,'' in \emph{Proc. Int. Conf. Learn. Represent. (ICLR)}, 2024.
+
+\bibitem{guo2017}
+C.~Guo, G.~Pleiss, Y.~Sun, and K.~Q. Weinberger, ``On calibration of modern neural networks,'' in \emph{Proc. 34th Int. Conf. Mach. Learn. (ICML)}, vol.~70 of PMLR, pp.~1321--1330, 2017.
+
+\bibitem{proskurina2024}
+I.~Proskurina, L.~Brun, G.~Metzler, and J.~Velcin, ``When quantization affects confidence of large language models?'' in \emph{Findings Assoc. Comput. Linguist.: NAACL 2024}, Mexico City, Mexico, pp.~1918--1928, 2024.
+
+\bibitem{shewale2026}
+O.~Shewale, D.~Kumar, and D.~K. Yadav, ``The vulnerability window: Decision instability in quantized reward models,'' Nov.~2026, arXiv:2611.27155.
+
+\bibitem{blagojevich2026}
+A.~Blagojevich and T.~Sunderland, ``The noise floor of a quantization comparison: Engine, restart, batch and kernel drift, measured against 8-bit and 4-bit effects in two decision models,'' Nov.~2026, arXiv:2611.15671.
+
+\bibitem{casanueva2020}
+I.~Casanueva, T.~Tem\v{c}inas, D.~Gerz, M.~Henderson, and I.~Vuli\'c, ``Efficient intent detection with dual sentence encoders,'' in \emph{Proc. 2nd Workshop Natural Lang. Process. Conversational AI (NLP4ConvAI)}, pp.~38--45, 2020.
+
+\bibitem{clark2019}
+C.~Clark, K.~Lee, M.-W. Chang, T.~Kwiatkowski, M.~Collins, and K.~Toutanova, ``BoolQ: Exploring the surprising difficulty of natural yes/no questions,'' in \emph{Proc. Conf. North Amer. Chapter Assoc. Comput. Linguist. (NAACL-HLT)}, pp.~2924--2936, 2019.
+
+\bibitem{socher2013}
+R.~Socher, A.~Perelygin, J.~Wu, J.~Chuang, C.~D. Manning, A.~Ng, and C.~Potts, ``Recursive deep models for semantic compositionality over a sentiment treebank,'' in \emph{Proc. Conf. Empirical Methods Natural Lang. Process. (EMNLP)}, pp.~1631--1642, 2013.
+
+\bibitem{larson2019}
+S.~Larson \emph{et~al.}, ``An evaluation dataset for intent classification and out-of-scope prediction,'' in \emph{Proc. Conf. Empirical Methods Natural Lang. Process. \& 9th Int. Joint Conf. Natural Lang. Process. (EMNLP-IJCNLP)}, Hong Kong, China, pp.~1311--1316, 2019.
+
+\bibitem{clef2026}
+Cloudflare, ``Cloudflare/clef-flash: Model card,'' Hugging Face, 2026. [Online]. Available: \url{https://huggingface.co/Cloudflare/clef-flash} (accessed Dec.~2026).
+
+\bibitem{glide2026}
+Fastino, ``fastino/GLiDE-9B: Model card,'' Hugging Face, Fastino Community License, rev.~eff5e5ff, 2026. [Online]. Available: \url{https://huggingface.co/fastino/GLiDE-9B} (accessed Dec.~2026).
+
+\bibitem{laya2026}
+Convai Innovations, ``Laya: Model card,'' Hugging Face, 2026. [Online]. Available: \url{https://huggingface.co/convaiinnovations/laya} (accessed Dec.~2026).
+
+\bibitem{mlxdecision2026}
+armbues, ``mlx-decision: Run decision models locally on Apple silicon with MLX,'' GitHub, 2026. [Online]. Available: \url{https://github.com/armbues/mlx-decision} (accessed Dec.~2026).
+
+\bibitem{nemotron2026}
+MrKingLollipop, ``NVIDIA-Nemotron-3.5-Decision-8B-MLX-8bit: Model card,'' Hugging Face, OpenMDW-1.1 licence, rev.~0ffc4408, 2026. [Online]. Available: \url{https://huggingface.co/MrKingLollipop/NVIDIA-Nemotron-3.5-Decision-8B-MLX-8bit} (accessed Dec.~2026).
+
+\bibitem{qwen4b2026}
+mlx-community, ``Qwen3-4B-Instruct-2507-bf16: MLX conversion of Qwen/Qwen3-4B-Instruct-2507,'' Hugging Face, 2026. [Online]. Available: \url{https://huggingface.co/mlx-community/Qwen3-4B-Instruct-2507-bf16} (accessed Dec.~2026).
+
+\bibitem{qwen32025}
+Qwen Team, ``Qwen3 technical report,'' 2025, arXiv:2505.09388.
+
+\bibitem{he2021}
+P.~He, J.~Gao, and W.~Chen, ``DeBERTaV3: Improving DeBERTa using ELECTRA-style pre-training with gradient-disentangled embedding sharing,'' 2021, arXiv:2111.09543.
+
+\bibitem{deberta2021}
+Microsoft, ``microsoft/deberta-v3-base: Model card,'' Hugging Face, 2021. [Online]. Available: \url{https://huggingface.co/microsoft/deberta-v3-base} (accessed Dec.~2026).
+
+\bibitem{mlx2023}
+A.~Hannun, J.~Digani, A.~Katharopoulos, and R.~Collobert, ``MLX: Efficient and flexible machine learning on Apple silicon,'' GitHub, 2023. [Online]. Available: \url{https://github.com/ml-explore/mlx} (accessed Dec.~2026).
+
+\bibitem{qwen30b2026}
+mlx-community, ``Qwen3-30B-A3B-Instruct-2507-4bit: MLX conversion of Qwen/Qwen3-30B-A3B-Instruct-2507,'' Hugging Face, 2026. [Online]. Available: \url{https://huggingface.co/mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit} (accessed Dec.~2026).
+
+\bibitem{dettmers2023}
+T.~Dettmers, A.~Pagnoni, A.~Holtzman, and L.~Zettlemoyer, ``QLoRA: Efficient finetuning of quantized LLMs,'' in \emph{Adv. Neural Inf. Process. Syst. (NeurIPS)}, vol.~36, pp.~10088--10115, 2023.
+
+\end{thebibliography}
+
+\section*{Disclosure of AI Tool Use}
+Gemini was used as an assistant at three stages of this work. For writing, it helped structure the comparison of related studies. For experiments, it helped write and debug the Python and shell evaluation scripts used to run the local benchmarks and timing replays. For the literature review, it helped locate related papers, summarise their contributions, and check that none of them already answered the research questions of this study.
+
+\end{document}
