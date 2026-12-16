@@ -27,7 +27,9 @@ llm/
 adapters/
 lora_data/
 synthetic/
-/analysis/
+/analysis/*
+!/analysis/RESULTS.md
+!/analysis/results.json
 /figures/
 
 # Signed declaration: kept locally and in zips, never pushed
